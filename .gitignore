@@ -1,0 +1,24 @@
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Local scratch outputs & packaged OJ ZIPs
+dev-result.json
+baseline-check.json
+*.zip
+
+# Intermediate training checkpoints & FCP pools (keep final 4 inference weights in src/*.npz)
+runs/**/*.npz
+runs/fcp_seed_pool*/
+runs/fcp_pool_*/
+runs/smoke_test/
+runs/v3_smoke/
+runs/kitchen_core_v2_backup.py
+
+# OS / editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

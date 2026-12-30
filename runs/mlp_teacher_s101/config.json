@@ -1,0 +1,16 @@
+{
+  "mode": "ppo",
+  "style": "balanced",
+  "models": {
+    "4eeb835630077d3ac492eb302e227c8338073bf46bfdecfcd4aa7947aef3d81d": "cramped_room.npz",
+    "0c7d07060f95ff5c2a7197312798f849b1aaa6fb2960c14d23c0b939a561cc80": "coord_ring.npz",
+    "158a3e88631a11515c6ff25befcf0efa9bfae9ad99565416e08b47909741e501": "forced_coord.npz",
+    "1d72bd4cf4b00ea973982da15722e4bbda616d31f042bbf7c8b566de3959da38": "asymm_advantages.npz",
+    "def32d060584a52cdd9931b092ac1265250f319740fbd8b24f763daa8311a32f": "counter_circuit.npz",
+    "3d1e502db070a91db6840d8693bf602fbefe85a7e518e831cd9fd0b1ee0ff234": "known-open.npz",
+    "bc4c87f4fdd08df31df6909633df7c99dd3f54986dde091520d64cfd152c4e2f": "known-ring.npz",
+    "fc4a748f0fc5eae84ff11866912970fb21e9ee6ffe9fe903e581b3c1f2e1bf8b": "known-bottleneck.npz",
+    "a3265f08354dd9c3c3a83a8a1993d748dde6875095849c50222a7668ce74f465": "known-handoff.npz",
+    "b1e1ed5bd9812ce2f272d0a181699e8aa9d77386144031a7d623b17bf5846e06": "known-multiroom.npz"
+  }
+}

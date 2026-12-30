@@ -1,0 +1,110 @@
+{
+  "s42_best_greedy": {
+    "B": 10.6497,
+    "self": 12.1417,
+    "cross": 10.109,
+    "transfer": 9.9687
+  },
+  "s123_best_greedy": {
+    "B": 10.581,
+    "self": 12.0875,
+    "cross": 9.9083,
+    "transfer": 10.0833
+  },
+  "s456_best_greedy": {
+    "B": 10.5128,
+    "self": 11.7,
+    "cross": 9.9993,
+    "transfer": 10.0958
+  },
+  "s2_best_greedy": {
+    "B": 10.5485,
+    "self": 11.6833,
+    "cross": 10.0708,
+    "transfer": 10.1302
+  },
+  "ens_3seeds_greedy": {
+    "B": 10.5658,
+    "self": 11.975,
+    "cross": 10.0347,
+    "transfer": 9.9531
+  },
+  "ens_s42_s123_s2_greedy": {
+    "B": 10.5696,
+    "self": 11.9042,
+    "cross": 10.0104,
+    "transfer": 10.074
+  },
+  "ens_4full_greedy": {
+    "B": 10.592,
+    "self": 11.9417,
+    "cross": 10.0486,
+    "transfer": 10.0573
+  },
+  "s42_best_withRL": {
+    "B": 10.9115,
+    "self": 12.1417,
+    "cross": 10.6413,
+    "transfer": 10.0869
+  },
+  "s2_best_withRL": {
+    "B": 10.7967,
+    "self": 11.6833,
+    "cross": 10.5921,
+    "transfer": 10.2169
+  },
+  "ens_3seeds_withRL": {
+    "B": 10.8312,
+    "self": 11.975,
+    "cross": 10.6,
+    "transfer": 10.0344
+  },
+  "ens_s42_s123_s2_withRL": {
+    "B": 10.8408,
+    "self": 11.9042,
+    "cross": 10.5913,
+    "transfer": 10.1519
+  },
+  "ens_4full_withRL": {
+    "B": 10.8519,
+    "self": 11.9417,
+    "cross": 10.6096,
+    "transfer": 10.1256
+  },
+  "v2_base_s42_greedy": {
+    "B": 10.2375,
+    "self": 11.4833,
+    "cross": 9.7806,
+    "transfer": 9.6771
+  },
+  "v2_base_s42_withRL": {
+    "B": 10.5142,
+    "self": 11.4833,
+    "cross": 10.3779,
+    "transfer": 9.7494
+  },
+  "v2_impa_s42_greedy": {
+    "B": 10.4786,
+    "self": 11.8917,
+    "cross": 9.9715,
+    "transfer": 9.826
+  },
+  "v2_impa_s42_withRL": {
+    "B": 10.7387,
+    "self": 11.8917,
+    "cross": 10.5287,
+    "transfer": 9.9006
+  },
+  "v2_impb_s42_greedy": {
+    "B": 9.4762,
+    "self": 10.5292,
+    "cross": 8.7917,
+    "transfer": 9.45
+  },
+  "v2_impb_s42_withRL": {
+    "B": 9.7808,
+    "self": 10.5292,
+    "cross": 9.335,
+    "transfer": 9.7013
+  }
+}

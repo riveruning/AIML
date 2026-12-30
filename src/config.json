@@ -1,0 +1,25 @@
+{
+  "self_weights": "self_weights.npz",
+  "cross_weights": "cross_weights.npz",
+  "self_portfolio": [
+    "self_weights.npz",
+    "port_weights_1.npz",
+    "cross_weights.npz"
+  ],
+  "cross_ensemble": [
+    "self_weights.npz",
+    "cross_weights.npz",
+    "ens_weights_2.npz"
+  ],
+  "use_rollout": true,
+  "self_rollout": true,
+  "cross_rollout": true,
+  "rl_cross_rollout": false,
+  "rollout_horizon": 30,
+  "rl_rollout_horizon": 18,
+  "rollout_prior": 0.25,
+  "self_chunk_len": 40,
+  "self_lookahead": 72,
+  "self_samples": 16,
+  "temperature": 0.0
+}

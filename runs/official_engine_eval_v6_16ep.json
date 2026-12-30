@@ -1,0 +1,317 @@
+{
+  "B": 11.294940476190476,
+  "self": 12.475,
+  "cross": 10.68923611111111,
+  "transfer": 11.023437500000004,
+  "self_by_family": {
+    "open": 11.5,
+    "ring": 13.791666666666666,
+    "bottleneck": 11.0,
+    "handoff": 16.270833333333332,
+    "multiroom": 9.8125
+  },
+  "cross_by_family": {
+    "open": 9.598958333333332,
+    "ring": 11.208333333333334,
+    "bottleneck": 10.15625,
+    "handoff": 13.534722222222221,
+    "multiroom": 8.947916666666666
+  },
+  "transfer_by_family": {
+    "open": 12.950520833333334,
+    "ring": 9.786458333333334,
+    "bottleneck": 11.9921875,
+    "handoff": 9.252604166666668,
+    "multiroom": 11.135416666666668
+  },
+  "self_details": {
+    "cramped_room": 12.375,
+    "coord_ring": 16.0,
+    "forced_coord": 16.0,
+    "asymm_advantages": 24.0,
+    "counter_circuit": 13.0,
+    "known-open": 10.625,
+    "known-ring": 12.375,
+    "known-bottleneck": 11.0,
+    "known-handoff": 8.8125,
+    "known-multiroom": 9.8125
+  },
+  "cross_details": {
+    "cramped_room": {
+      "greedy_balanced": {
+        "role0": 9.125,
+        "role1": 10.75,
+        "avg": 9.9375
+      },
+      "greedy_delivery": {
+        "role0": 8.5625,
+        "role1": 10.5625,
+        "avg": 9.5625
+      },
+      "greedy_patient": {
+        "role0": 7.8125,
+        "role1": 11.125,
+        "avg": 9.46875
+      }
+    },
+    "coord_ring": {
+      "greedy_balanced": {
+        "role0": 12.75,
+        "role1": 13.0625,
+        "avg": 12.90625
+      },
+      "greedy_delivery": {
+        "role0": 13.0625,
+        "role1": 13.1875,
+        "avg": 13.125
+      },
+      "greedy_patient": {
+        "role0": 13.0625,
+        "role1": 13.25,
+        "avg": 13.15625
+      }
+    },
+    "forced_coord": {
+      "greedy_balanced": {
+        "role0": 13.3125,
+        "role1": 13.625,
+        "avg": 13.46875
+      },
+      "greedy_delivery": {
+        "role0": 13.625,
+        "role1": 13.6875,
+        "avg": 13.65625
+      },
+      "greedy_patient": {
+        "role0": 13.5,
+        "role1": 13.6875,
+        "avg": 13.59375
+      }
+    },
+    "asymm_advantages": {
+      "greedy_balanced": {
+        "role0": 19.3125,
+        "role1": 19.3125,
+        "avg": 19.3125
+      },
+      "greedy_delivery": {
+        "role0": 19.4375,
+        "role1": 19.1875,
+        "avg": 19.3125
+      },
+      "greedy_patient": {
+        "role0": 19.0,
+        "role1": 19.1875,
+        "avg": 19.09375
+      }
+    },
+    "counter_circuit": {
+      "greedy_balanced": {
+        "role0": 10.875,
+        "role1": 10.75,
+        "avg": 10.8125
+      },
+      "greedy_delivery": {
+        "role0": 9.75,
+        "role1": 10.0625,
+        "avg": 9.90625
+      },
+      "greedy_patient": {
+        "role0": 10.5,
+        "role1": 10.6875,
+        "avg": 10.59375
+      }
+    },
+    "known-open": {
+      "greedy_balanced": {
+        "role0": 9.375,
+        "role1": 9.375,
+        "avg": 9.375
+      },
+      "greedy_delivery": {
+        "role0": 9.4375,
+        "role1": 9.4375,
+        "avg": 9.4375
+      },
+      "greedy_patient": {
+        "role0": 9.8125,
+        "role1": 9.8125,
+        "avg": 9.8125
+      }
+    },
+    "known-ring": {
+      "greedy_balanced": {
+        "role0": 9.3125,
+        "role1": 10.375,
+        "avg": 9.84375
+      },
+      "greedy_delivery": {
+        "role0": 9.6875,
+        "role1": 10.75,
+        "avg": 10.21875
+      },
+      "greedy_patient": {
+        "role0": 9.75,
+        "role1": 10.875,
+        "avg": 10.3125
+      }
+    },
+    "known-bottleneck": {
+      "greedy_balanced": {
+        "role0": 10.0,
+        "role1": 10.1875,
+        "avg": 10.09375
+      },
+      "greedy_delivery": {
+        "role0": 9.9375,
+        "role1": 10.3125,
+        "avg": 10.125
+      },
+      "greedy_patient": {
+        "role0": 10.1875,
+        "role1": 10.3125,
+        "avg": 10.25
+      }
+    },
+    "known-handoff": {
+      "greedy_balanced": {
+        "role0": 7.625,
+        "role1": 7.875,
+        "avg": 7.75
+      },
+      "greedy_delivery": {
+        "role0": 7.875,
+        "role1": 7.625,
+        "avg": 7.75
+      },
+      "greedy_patient": {
+        "role0": 7.8125,
+        "role1": 7.9375,
+        "avg": 7.875
+      }
+    },
+    "known-multiroom": {
+      "greedy_balanced": {
+        "role0": 9.125,
+        "role1": 9.0,
+        "avg": 9.0625
+      },
+      "greedy_delivery": {
+        "role0": 8.5,
+        "role1": 8.625,
+        "avg": 8.5625
+      },
+      "greedy_patient": {
+        "role0": 9.3125,
+        "role1": 9.125,
+        "avg": 9.21875
+      }
+    }
+  },
+  "transfer_details": {
+    "val-open-1001": {
+      "self": 14.5625,
+      "cross": 12.5625,
+      "total": 13.5625,
+      "partners": {
+        "greedy_balanced": 12.625,
+        "greedy_delivery": 12.3125,
+        "greedy_patient": 12.75
+      }
+    },
+    "val-open-1002": {
+      "self": 12.875,
+      "cross": 11.802083333333334,
+      "total": 12.338541666666668,
+      "partners": {
+        "greedy_balanced": 11.875,
+        "greedy_delivery": 11.65625,
+        "greedy_patient": 11.875
+      }
+    },
+    "val-ring-1101": {
+      "self": 11.6875,
+      "cross": 8.114583333333334,
+      "total": 9.901041666666668,
+      "partners": {
+        "greedy_balanced": 8.25,
+        "greedy_delivery": 8.0,
+        "greedy_patient": 8.09375
+      }
+    },
+    "val-ring-1102": {
+      "self": 10.75,
+      "cross": 8.59375,
+      "total": 9.671875,
+      "partners": {
+        "greedy_balanced": 8.71875,
+        "greedy_delivery": 8.28125,
+        "greedy_patient": 8.78125
+      }
+    },
+    "val-bottleneck-1201": {
+      "self": 13.4375,
+      "cross": 11.739583333333334,
+      "total": 12.588541666666668,
+      "partners": {
+        "greedy_balanced": 11.9375,
+        "greedy_delivery": 11.1875,
+        "greedy_patient": 12.09375
+      }
+    },
+    "val-bottleneck-1202": {
+      "self": 11.875,
+      "cross": 10.916666666666666,
+      "total": 11.395833333333332,
+      "partners": {
+        "greedy_balanced": 10.8125,
+        "greedy_delivery": 10.875,
+        "greedy_patient": 11.0625
+      }
+    },
+    "val-handoff-1301": {
+      "self": 10.0,
+      "cross": 8.833333333333334,
+      "total": 9.416666666666668,
+      "partners": {
+        "greedy_balanced": 8.75,
+        "greedy_delivery": 8.9375,
+        "greedy_patient": 8.8125
+      }
+    },
+    "val-handoff-1302": {
+      "self": 10.0,
+      "cross": 8.177083333333334,
+      "total": 9.088541666666668,
+      "partners": {
+        "greedy_balanced": 8.09375,
+        "greedy_delivery": 8.09375,
+        "greedy_patient": 8.34375
+      }
+    },
+    "val-multiroom-1401": {
+      "self": 12.5625,
+      "cross": 10.927083333333334,
+      "total": 11.744791666666668,
+      "partners": {
+        "greedy_balanced": 10.96875,
+        "greedy_delivery": 10.90625,
+        "greedy_patient": 10.90625
+      }
+    },
+    "val-multiroom-1402": {
+      "self": 11.1875,
+      "cross": 9.864583333333334,
+      "total": 10.526041666666668,
+      "partners": {
+        "greedy_balanced": 10.3125,
+        "greedy_delivery": 9.0625,
+        "greedy_patient": 10.21875
+      }
+    }
+  },
+  "max_cond_inf_s": 55.36830696457764,
+  "max_batch_inf_s": 1.1022618249990046,
+  "total_agent_inf_s": 2940.701241816132,
+  "zero_rate": 0.0
+}
