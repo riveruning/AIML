@@ -4,38 +4,35 @@ Matches the JAX training network bit-for-bit (within float32 ~1e-5 tolerance).
 Zero JAX/PyTorch runtime dependency for ultra-fast, portable OJ CPU inference.
 """
 import ctypes
-import os
 import numpy as np
 
 
 def _limit_blas_threads():
-    """Prevent OpenBLAS/MKL thread-spawning thrash on tiny (B<=16, 256) CPU matmuls inside 1-CPU OJ containers."""
-    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-        os.environ.setdefault(var, "1")
+    """Handle hosts that imported NumPy before loading the policy."""
     try:
         import threadpoolctl
-        threadpoolctl.threadpool_limits(limits=1)
-    except Exception:
+        threadpoolctl.threadpool_limits(limits=1, user_api="blas")
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, TypeError):
         pass
+
+    # Some NumPy wheels bundle OpenBLAS with a renamed symbol and the
+    # evaluation environment need not include threadpoolctl.
     try:
-        # On Linux containers, find any already-loaded OpenBLAS/MKL shared library via /proc/self/maps
-        if os.path.exists("/proc/self/maps"):
-            seen = set()
-            with open("/proc/self/maps", "r", encoding="utf-8", errors="ignore") as fp:
-                for line in fp:
-                    if ("openblas" in line or "mkl_rt" in line) and ".so" in line:
-                        path = line.strip().split()[-1]
-                        if path not in seen and os.path.exists(path):
-                            seen.add(path)
-                            try:
-                                lib = ctypes.CDLL(path)
-                                for fn in ("openblas_set_num_threads", "scipy_openblas_set_num_threads",
-                                           "scipy_openblas_set_num_threads64_", "MKL_Set_Num_Threads"):
-                                    if hasattr(lib, fn):
-                                        getattr(lib, fn)(1)
-                            except Exception:
-                                pass
-    except Exception:
+        from pathlib import Path
+        directory = Path(np.__file__).resolve().parents[1] / "numpy.libs"
+        for file in directory.glob("*openblas*"):
+            if not file.is_file():
+                continue
+            lib = ctypes.CDLL(str(file))
+            for name in ("scipy_openblas_set_num_threads64_", "scipy_openblas_set_num_threads",
+                         "openblas_set_num_threads64_", "openblas_set_num_threads"):
+                if hasattr(lib, name):
+                    setter = getattr(lib, name)
+                    setter.argtypes = [ctypes.c_int]
+                    setter.restype = None
+                    setter(1)
+                    return
+    except (OSError, AttributeError, RuntimeError, TypeError, ValueError):
         pass
 
 

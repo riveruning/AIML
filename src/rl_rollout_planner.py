@@ -1,16 +1,7 @@
-"""Bayesian Online Partner Identification + Logit-Biased RL-Guided Online MPC.
+"""Online partner identification, cooperative routes and bounded best responses.
 
-Pure NumPy, 100% map-agnostic, zero communication, zero private info, strict episode independence:
-  - Mode A (Self-Play, self_mismatches == 0):
-      Zero-communication Chunked Logit-Biased RL-Guided Beam Search across our portfolio of
-      genuinely trained CTDE MAPPO GRU RL specialist actors. Agent 0 and Agent 1 see identical
-      public observations, compute an identical deterministic per-episode stagger from public
-      initial positions, and independently derive the exact same optimal chunked trajectory
-      with 0 twin mismatches. During active chunk execution, zero live NN calls are needed.
-  - Mode B/C (Cross-Play — Greedy, Laggy, Unseen RL, Hidden Teacher PPO, Role-Biased, Idle):
-      Online partner behavior identification (greedy vs laggy vs idle vs onion-heavy vs
-      delivery-heavy vs general RL) + Closed-Loop Logit-Biased & Deterministic-Branch RL-MPC
-      Rollout Best-Response + Handoff Counter-Clog Anti-Deadlock Guard.
+The neural beam planner only sees a synthetic episode on a static layout.
+Live episodes have independent entry paths, partner trackers and search limits.
 """
 from collections import deque
 import numpy as np
@@ -82,7 +73,7 @@ SELF_ROLE_PAIRS = [
 ]
 
 
-def _fast_greedy_action(obs, role, geo):
+def _fast_greedy_action(obs, role, geo, delivery=False):
     """Ultra-fast deterministic greedy-style partner predictor using cached MapGeo."""
     objs = obs["objects"]
     timers = obs["pot_timers"]
@@ -174,13 +165,13 @@ def _fast_greedy_action(obs, role, geo):
             elif o == 5:
                 n_cnt_b += 1
                 if cooking and ot_not_pl and can_pot:
-                    consider(c, -4.0)
+                    consider(c, -8.0 if delivery else -4.0)
             elif o == 9:
-                consider(c, -12.0)
+                consider(c, -20.0 if delivery else -12.0)
         if cooking and ot_not_pl:
             if can_pot or n_cnt_b == 0:
                 for b in geo.plate_piles:
-                    consider(b, -3.0)
+                    consider(b, -7.0 if delivery else -3.0)
         if need:
             if can_pot or n_cnt_o < 2:
                 for op_c in geo.onion_piles:
@@ -223,14 +214,23 @@ class MicroSim:
         self.inv = [int(p0["inventory"]), int(p1["inventory"])]
         self.rem = int(obs["remaining"])
 
-    def clone(self):
+    def clone(self, search=False):
         c = MicroSim.__new__(MicroSim)
         c.geo = self.geo
         c.walls = self.walls
         c.walls_py = self.walls_py
-        c.objects = [r[:] for r in self.objects]
-        c.pot_timers = [r[:] for r in self.pot_timers]
-        c.pos = [self.pos[0][:], self.pos[1][:]]
+        if search:
+            # step() replaces positions and copies counter rows on write.
+            # Only pot cells can change in the timer grid.
+            c.objects = self.objects
+            c.pot_timers = self.pot_timers[:]
+            for _, y in self.geo.pots:
+                c.pot_timers[y] = self.pot_timers[y][:]
+            c.pos = self.pos
+        else:
+            c.objects = [r[:] for r in self.objects]
+            c.pot_timers = [r[:] for r in self.pot_timers]
+            c.pos = [self.pos[0][:], self.pos[1][:]]
         c.dir = [self.dir[0], self.dir[1]]
         c.inv = [self.inv[0], self.inv[1]]
         c.rem = self.rem
@@ -261,8 +261,8 @@ class MicroSim:
             self.rem,
             self.pos[0][0], self.pos[0][1], self.dir[0], self.inv[0],
             self.pos[1][0], self.pos[1][1], self.dir[1], self.inv[1],
-            tuple(tuple(r) for r in self.objects),
-            tuple(tuple(r) for r in self.pot_timers),
+            tuple(map(tuple, self.objects)),
+            tuple(self.pot_timers[y][x] for x,y in self.geo.pots),
         )
 
     def step(self, a0, a1):
@@ -319,6 +319,8 @@ class MicroSim:
                 self.inv[j] = 1
                 soups += 1.0
             elif obj == 2 and inv != 1:
+                self.objects = objs = objs[:]
+                objs[fy] = objs[fy][:]
                 objs[fy][fx] = inv
                 self.inv[j] = 1
             elif inv == 1:
@@ -328,6 +330,8 @@ class MicroSim:
                     self.inv[j] = 5
                 elif obj == 3 or obj == 5 or obj == 9:
                     self.inv[j] = obj
+                    self.objects = objs = objs[:]
+                    objs[fy] = objs[fy][:]
                     objs[fy][fx] = 2
 
         for px, py in self.geo.pots:
@@ -523,6 +527,75 @@ def _select_cross_candidates(obs, role, my_inv, valid, rl_logits, geo):
     return out
 
 
+def _retime_joint_plan(start, plan):
+    """Remove independent detours and waits, keeping every successful interaction.
+
+    Replay both paths through the simulator. A failed interaction (e.g. waiting
+    for a pot or a handoff) may be retried, but changed outcomes reject the edit.
+    """
+    original = start.clone()
+    paths = [[], []]
+    walks = [[tuple(p)] for p in start.pos]
+    deliveries = 0
+    for frame in plan:
+        before = original.inv[:]
+        deliveries += original.step(*frame[:2])
+        for r in (0, 1):
+            path, walk = paths[r], walks[r]
+            pos = tuple(original.pos[r])
+            if before[r] != original.inv[r]:
+                path.extend(walk[1:])
+                path.append((original.dir[r], original.inv[r], 5))
+                walk[:] = [pos]
+            elif pos != walk[-1]:
+                if pos in walk:
+                    del walk[walk.index(pos)+1:]
+                else:
+                    walk.append(pos)
+    for r in (0, 1):
+        paths[r].extend(walks[r][1:])
+
+    s = start.clone()
+    out = []
+    idx = [0, 0]
+    served = 0
+    while idx[0] < len(paths[0]) or idx[1] < len(paths[1]):
+        if len(out) >= len(plan)-1:
+            return plan
+        actions = [4, 4]
+        for r in (0, 1):
+            if idx[r] == len(paths[r]):
+                continue
+            event = paths[r][idx[r]]
+            if len(event) == 3:
+                actions[r] = 5 if s.dir[r] == event[0] else event[0]
+            else:
+                actions[r] = DIRS.index((event[0]-s.pos[r][0], event[1]-s.pos[r][1]))
+        out.append((*actions, tuple(s.pos[0]), tuple(s.pos[1]), *s.inv))
+        inv = s.inv[:]
+        served += s.step(*actions)
+        for r in (0, 1):
+            if actions[r] == 4:
+                continue
+            event = paths[r][idx[r]]
+            if len(event) == 2:
+                idx[r] += int(tuple(s.pos[r]) == event)
+            elif s.inv[r] != inv[r]:
+                if s.inv[r] != event[1]:
+                    return plan
+                idx[r] += 1
+    if not out or served != deliveries or s.objects != original.objects:
+        return plan
+    # At the original deadline no pot may be behind the unmodified schedule.
+    saved = len(plan)-len(out)
+    for x, y in start.geo.pots:
+        t = s.pot_timers[y][x]
+        old = original.pot_timers[y][x]
+        if (t != old if max(t, old) > 20 else t-saved > old):
+            return plan
+    return out
+
+
 def _plan_self_chunk(sim0, geo, actors, chunk_len=36, lookahead=72, n_samples=18, seed=60000):
     """Run 2-Stage Top-3 Diverse Logit-Biased + Stochastic RL-Guided Beam Search for one chunk.
 
@@ -685,29 +758,31 @@ def _plan_self_chunk(sim0, geo, actors, chunk_len=36, lookahead=72, n_samples=18
             init2.append((sims1[ii], trs0_1[ii], trs1_1[ii], h0_c, h1_c, c_ai, 0.0, 0.0, cb0, cb1, sc1_raw[ii]))
             parent_map.append(ii)
 
-    _, sc2_tot, *_ = _roll_stage(init2, rem_after, 0, disc_init=disc1)
-    best_parent = parent_map[int(np.argmax(sc2_tot))]
-    return rec1[best_parent], None
+    _, sc2_tot, _, _, _, _, _, rec2, _ = _roll_stage(init2, rem_after, rem_after, disc_init=disc1)
+    best = int(np.argmax(sc2_tot))
+    plan = rec1[parent_map[best]] + rec2[best]
+    # Keep a prefix of the verified continuation to amortize the next search.
+    if sim0.rem > lookahead:
+        plan = plan[:chunk_len + 8]
+    return _retime_joint_plan(sim0, plan), None
 
 
 class DualEpisodeController:
-    """Per-episode Bayesian Dual-Specialist RL + Chunked Self-Beam + Adaptive Cross-MPC."""
+    """Per-episode route verification, partner tracking and action selection."""
 
     def __init__(self, role, actor_self, actor_cross, actors_self=None,
                  use_rollout=True, horizon=28, rl_horizon=22, prior_weight=0.25,
                  self_rollout=True, cross_rollout=True, rl_cross_rollout=True,
                  self_chunk_len=50, self_lookahead=68, self_samples=12,
-                 shared_chunk_cache=None):
+                 shared_chunk_cache=None, routes=None):
+        self.routes = routes or {}
         self.role = role
         self.ot_role = 1 - role
         self.actors_self = actors_self if (actors_self is not None and len(actors_self) > 0) else [actor_self]
         self.use_rollout = use_rollout
-        self.horizon = horizon
-        self.rl_horizon = rl_horizon
-        self.prior_weight = prior_weight
+        self.horizon = min(44, max(1, horizon))
         self.self_rollout = self_rollout
         self.cross_rollout = cross_rollout
-        self.rl_cross_rollout = rl_cross_rollout
         self.self_chunk_len = self_chunk_len
         self.self_lookahead = self_lookahead
         self.self_samples = self_samples
@@ -717,8 +792,6 @@ class DualEpisodeController:
         self.ot_tracker = kc.EpisodeTracker(self.ot_role)
         self.ot_h_self = actor_self.init_hidden(1)
         self.ot_h_cross = actor_cross.init_hidden(1)
-        self.port_h0 = [a.init_hidden(1) for a in self.actors_self]
-        self.port_h1 = [a.init_hidden(1) for a in self.actors_self]
 
         self.is_self_mode = True
         self.self_mismatches = 0
@@ -727,21 +800,29 @@ class DualEpisodeController:
         self.gr_raw_ema = 0.50
         self.gr_raw_hits = 0
         self.gr_raw_tot = 0
+        self.recent_matches = deque(maxlen=64)
+        self.keep_tracking = False
+        self.standoff_key = None
+        self.standoff_steps = 0
+        self.collisions = 0
         self.prev_pred_self = None
         self.prev_pred_cr = None
         self.prev_pred_gr = None
+        self.prev_styles = None
+        self.delivery_evidence = 0
         self.prev_ot_pos = None
         self.prev_ot_dir = None
         self.prev_ot_inv = None
 
-        # Mode A: Chunked RL-Beam state (stagger set strictly from OWN initial positions!)
+        # Each episode independently joins a route and verifies every frame.
         self.self_plan = []
         self.self_plan_idx = 0
-        self.self_plan_snap = None
-        self.self_start_step = 3
-        self.ep_hash = 0
+        self.layout_plan = None
+        self.segment_idx = 0
+        self.reverse = False
+        self.self_start_step = 2
 
-        # Mode B/C: Anti-deadlock + Ready-pot rescue + Bridge-abandon guard + Closed-Loop RL-MPC state
+        # Cross-play guards and per-episode search budget.
         self.handoff_clog_steps = 0
         self.handoff_res_steps = 0
         self.clog_drop_pending = False
@@ -751,11 +832,10 @@ class DualEpisodeController:
         self.prev_br_onions = 0
         self.disable_conn_bridge = False
         self.partner_stubborn_hits = 0
-        self.active_bias = B_ZERO
-        self.active_init_cand = CAND_PURE_RL
-        self.committed_inv = -1
-        self.prev_pots_sig = None
-        self.steps_since_plan = 99
+        self.response = deque()
+        self.next_search = 0
+        self.searches_left = 44
+        self.geo = None
         self.step_count = 0
 
     @property
@@ -763,6 +843,14 @@ class DualEpisodeController:
         # Strict greedy classifier: prevents false-triggering Mode C greedy rollout on non-greedy MLP PPO teachers!
         if self.is_self_mode or self.gr_raw_tot < 10:
             return False
+        # A short opening in a narrow passage is weak evidence. Keep checking the
+        # cheap predictor after turning off the costly neural partner simulation.
+        if len(self.recent_matches) >= 48:
+            rate = sum(self.recent_matches) / len(self.recent_matches)
+            if rate >= 0.91:
+                return True
+            if rate < 0.74:
+                return False
         raw_rate = self.gr_raw_hits / self.gr_raw_tot
         return (raw_rate >= 0.80) and (self.gr_match_ema >= 0.55) and (self.gr_match_ema >= self.cr_match_ema + 0.08)
 
@@ -770,20 +858,21 @@ class DualEpisodeController:
         """Zero-NN fast path while executing a verified self-play chunk! Returns primitive action or None."""
         if not (self.is_self_mode and self.self_plan_idx < len(self.self_plan)):
             return None
-        a0, a1, ep0, ep1, ei0, ei1 = self.self_plan[self.self_plan_idx]
+        a0, a1, ep0, ep1, ei0, ei1, *face = self.self_plan[self.self_plan_idx]
         p0 = obs["players"][0]["position"]
         p1 = obs["players"][1]["position"]
         cp0 = (p0[0], p0[1])
         cp1 = (p1[0], p1[1])
         ci0 = int(obs["players"][0]["inventory"])
         ci1 = int(obs["players"][1]["inventory"])
-        if (cp0, cp1, ci0, ci1) != (ep0, ep1, ei0, ei1):
+        if ((cp0, cp1, ci0, ci1) != (ep0, ep1, ei0, ei1)
+                or (face and face != [p["direction"] for p in obs["players"]])):
             # Partner diverged -> exit self_mode immediately and fall through to Mode B/C!
             self.self_mismatches += 1
             self.is_self_mode = False
             self.self_plan = []
             self.self_plan_idx = 0
-            self.self_plan_snap = None
+            self.layout_plan = None
             return None
 
         self.step_count += 1
@@ -797,30 +886,21 @@ class DualEpisodeController:
         my_tracker.last_my_action = int(a_me)
         self.ot_tracker.last_my_action = int(a_ot)
 
-        # If chunk just completed, restore exact end-of-chunk trackers & winning hidden states!
-        if self.self_plan_idx >= len(self.self_plan) and self.self_plan_snap is not None:
-            tr0_e, tr1_e, win_ai, eh0, eh1 = self.self_plan_snap
-            tr_me_e, tr_ot_e = (tr0_e, tr1_e) if self.role == 0 else (tr1_e, tr0_e)
-            # Copy exact end-of-chunk tracker state into live trackers
-            for attr in ("prev_my_pos", "prev_other_pos", "prev_other_inv", "prev_other_dists",
-                         "my_stuck", "other_stuck", "last_my_action", "last_failed_cell",
-                         "detour_timer", "wait_break", "last_target_cell", "prev_my_inv",
-                         "osc_count", "steps", "ot_onion_steps", "ot_plate_steps",
-                         "ot_soup_steps", "ot_idle_steps", "ot_move_ema"):
-                setattr(my_tracker, attr, getattr(tr_me_e, attr))
-                setattr(self.ot_tracker, attr, getattr(tr_ot_e, attr))
-            my_tracker.pos_hist = deque(tr_me_e.pos_hist, maxlen=12)
-            self.ot_tracker.pos_hist = deque(tr_ot_e.pos_hist, maxlen=12)
-            my_tracker.ot_delta_ema = tr_me_e.ot_delta_ema.copy()
-            self.ot_tracker.ot_delta_ema = tr_ot_e.ot_delta_ema.copy()
-            for ai, act_p in enumerate(self.actors_self):
-                if ai == win_ai:
-                    self.port_h0[ai] = eh0.copy()
-                    self.port_h1[ai] = eh1.copy()
-                else:
-                    self.port_h0[ai] = act_p.init_hidden(1)
-                    self.port_h1[ai] = act_p.init_hidden(1)
-            self.self_plan_snap = None
+        if self.layout_plan and self.segment_idx == 0 and 8 <= self.step_count <= 29:
+            self.layout_plan = self.layout_plan.prepare(self.step_count)
+
+        # Extend a geometry-only route lazily. Verify the next predicted
+        # frame against the actual observation on the next call as usual.
+        if self.self_plan_idx == len(self.self_plan) and self.layout_plan and obs["remaining"] > 1:
+            from route_policy import replay
+            self.segment_idx += 1
+            suffix = self.layout_plan.segment(self.segment_idx)
+            if suffix:
+                sim = MicroSim(obs, self.geo)
+                sim.step(a0, a1)
+                if self.reverse:
+                    suffix = [pair[::-1] for pair in suffix]
+                self.self_plan.extend(replay(sim, suffix, self.reverse))
         return int(a_me)
 
     def _check_handoff_anti_deadlock(self, obs, geo, my_inv, my_valid):
@@ -858,6 +938,15 @@ class DualEpisodeController:
                     sh_plates += 1
             elif o == 2 and d_wall[um] < INF:
                 has_non_sh_empty = True
+
+        # If we take another onion with nowhere to discard it and both pots
+        # finish, neither player can obtain the plate needed to free a pot.
+        if (not can_P_me and not has_non_sh_empty and n_act and empty_sh
+                and not sh_plates and obs["players"][self.ot_role]["inventory"] != 5):
+            if my_inv == 1 and my_valid[kc.ACT_PICK_PLATE_PILE]:
+                return kc.ACT_PICK_PLATE_PILE
+            if my_inv == 5 and my_valid[kc.ACT_DROP_HANDOFF_PLATE]:
+                return kc.ACT_DROP_HANDOFF_PLATE
 
         # Finish pending drop of cleared shared onion onto a non-shared counter!
         if self.clog_drop_pending:
@@ -977,6 +1066,79 @@ class DualEpisodeController:
                 return kc.ACT_DROP_CLEAR
         return None
 
+    def resolve_standoff(self, obs, geo, tracker, action):
+        """Break repeated synchronized collisions without interrupting cooking."""
+        me, partner = obs["players"][self.role], obs["players"][self.ot_role]
+        p,q = tuple(me["position"]),tuple(partner["position"])
+        key = p,q,me["inventory"],partner["inventory"]
+        if key != self.standoff_key:
+            self.standoff_key = key
+            self.standoff_steps = self.collisions = 0
+        else:
+            self.standoff_steps += 1
+            if action < 4:
+                dx,dy = DIRS[action]
+                if (p[0]+dx,p[1]+dy) in geo.cell_to_id:
+                    self.collisions += 1
+        # Do not attract a hungry partner into a blind alley by caching a
+        # spare onion behind us. They would have to walk through us to take it.
+        u = geo.cell_to_id[p]
+        if (action == 5 and me["inventory"] == 3 and geo.degree_py[u] == 1
+                and geo.num_comps == 1 and geo.d_O_py[u] <= 1):
+            dx,dy = DIRS[me["direction"]]
+            x,y = p[0]+dx,p[1]+dy
+            if obs["objects"][y][x] == 2 and geo.dist_py[u][geo.cell_to_id[q]] <= 3:
+                escape,_ = geo.neighbors[u][0]
+                tracker.last_my_action = escape
+                return escape
+        if self.standoff_steps < 3 or self.collisions < 2 or action == 5:
+            return action
+        if abs(p[0]-q[0])+abs(p[1]-q[1]) == 2:
+            # Holding still over the next attempted move shifts the phase of
+            # two agents repeatedly moving into the same empty tile.
+            if self.standoff_steps % 5 in (3,4):
+                tracker.last_my_action = 4
+                return 4
+        elif self.standoff_steps % 5 == 3 and geo.dist_py[geo.cell_to_id[p]][geo.cell_to_id[q]] == 1:
+            alt = geo.yield_step(p,q,force_move=True,avoid_traps=True)
+            if alt != 4:
+                tracker.last_my_action = alt
+                tracker.detour_timer = 3
+                return alt
+        return action
+
+    def _finish_orders(self, obs, geo, inv, valid, targets):
+        """Spend the last cooking cycle on soups that can still reach a goal."""
+        if valid[kc.ACT_DELIVER_SOUP]:
+            return kc.ACT_DELIVER_SOUP
+        players = obs["players"]
+        other = players[self.ot_role]["inventory"]
+        u = geo.cell_to_id[tuple(players[self.role]["position"])]
+        if inv == 1 and valid[kc.ACT_PICK_SOUP_CNT] and geo.d_X_py[u] < INF:
+            return kc.ACT_PICK_SOUP_CNT
+        timers = obs["pot_timers"]
+        active = sum(timers[y][x] <= min(20, obs["remaining"] - 3) for x, y in geo.pots)
+        if not active:
+            return None
+        if inv == 5 and valid[kc.ACT_SCOOP_POT_A]:
+            return kc.ACT_SCOOP_POT_A
+        if other == 5 and active == 1:
+            return None
+        supplier = geo.d_P_py[u] >= INF
+        if supplier:
+            if any(obs["objects"][y][x] == 5 for x, y in geo.shared_counters):
+                return None
+            if inv == 5 and valid[kc.ACT_DROP_HANDOFF_PLATE]:
+                return kc.ACT_DROP_HANDOFF_PLATE
+        if inv == 1:
+            plates = [a for a in (kc.ACT_PICK_PLATE_CNT, kc.ACT_PICK_PLATE_PILE)
+                      if valid[a] and not (supplier and a == kc.ACT_PICK_PLATE_CNT)]
+            if plates:
+                return min(plates, key=lambda a: geo.dist_to_wall_py[targets[a][0]][u])
+        if inv == 3 and valid[kc.ACT_DROP_CLEAR]:
+            return kc.ACT_DROP_CLEAR
+        return None
+
     def _infer_partner_mode(self, my_tracker):
         """Classify partner online from my_tracker's partner observations (strictly per-episode!)."""
         ot_s = max(my_tracker.steps, 1)
@@ -989,7 +1151,7 @@ class DualEpisodeController:
 
     def choose_action(self, obs, geo, my_tracker, my_tg, my_pot, actor_self, actor_cross,
                       lg_self, h_self, lg_cross, h_cross, my_valid, my_feat, rng_live,
-                      lg_cross_ens=None):
+                      lg_cross_ens=None, batch_routes=None):
         """Return primitive action in {0..5}."""
         self.step_count += 1
         ot = obs["players"][self.ot_role]
@@ -997,13 +1159,15 @@ class DualEpisodeController:
         cur_dir = int(ot["direction"])
         cur_inv = int(ot["inventory"])
 
-        # Step 1: set strictly per-episode deterministic stagger from OWN public initial positions!
-        # Starts by step 2..5 (zero wasted opening steps on fixed-spawn maps, <=4 concurrent chunks on random maps!)
+        # A public reference may need all 400 ticks. For unseen geometry
+        # check the first transition before paying for a simulated opening.
         if self.step_count == 1:
-            p0 = obs["players"][0]["position"]
-            p1 = obs["players"][1]["position"]
-            self.ep_hash = int(p0[0]) * 31 + int(p0[1]) * 17 + int(p1[0]) * 13 + int(p1[1]) * 7
-            self.self_start_step = 2 + (self.ep_hash % 4)
+            # In disconnected kitchens the partner has so few legal paths that
+            # a high walk-match rate alone does not distinguish policy styles.
+            self.keep_tracking = geo.num_comps == 1
+            if self.use_rollout and self.self_rollout:
+                from route_policy import layout
+                self.self_start_step = 1 if layout(MicroSim(obs, geo)) in self.routes else 2
 
         # 1. Infer partner's actual primitive action from transition
         if self.prev_ot_pos is not None:
@@ -1029,18 +1193,22 @@ class DualEpisodeController:
                     if actual != self.prev_pred_self:
                         self.self_mismatches += 1
                         self.is_self_mode = False
+                if self.prev_styles:
+                    normal, eager = self.prev_styles
+                    self.delivery_evidence += int(actual == eager) - int(actual == normal)
                 if self.prev_pred_gr is not None:
                     hit_gr = 1.0 if actual == self.prev_pred_gr else 0.0
                     self.gr_raw_ema = 0.85 * self.gr_raw_ema + 0.15 * hit_gr
                     self.gr_raw_hits += int(hit_gr)
                     self.gr_raw_tot += 1
+                    self.recent_matches.append(int(hit_gr))
                 if self.prev_pred_cr is not None and self.prev_pred_gr is not None and self.prev_pred_cr != self.prev_pred_gr:
                     self.cr_match_ema = 0.75 * self.cr_match_ema + 0.25 * (1.0 if actual == self.prev_pred_cr else 0.0)
                     self.gr_match_ema = 0.75 * self.gr_match_ema + 0.25 * (1.0 if actual == self.prev_pred_gr else 0.0)
 
         # 2. Update partner predictors (exact twin check while in self_mode; greedy vs cross check for steps <= 40;
         #    always keep lightweight ot_tracker stats updated in Mode B/C for online partner-mode inference!)
-        need_ot_eval = self.is_self_mode or (self.step_count <= 40)
+        need_ot_eval = self.step_count <= 40
         f_ot = v_ot = tg_ot = pot_ot = lg_os = None
         if need_ot_eval:
             f_ot, v_ot, tg_ot, _, pot_ot = kc.extract_state_and_targets(obs, self.ot_role, self.ot_tracker, geo=geo)
@@ -1063,41 +1231,50 @@ class DualEpisodeController:
             self.prev_pred_cr = None
             self.prev_pred_gr = None
 
+        if self.keep_tracking and not self.is_self_mode and self.step_count > 40:
+            self.prev_pred_gr = _fast_greedy_action(obs, self.ot_role, geo)
+        self.prev_styles = None
+        if (not self.is_self_mode and self.keep_tracking and self.prev_pred_gr is not None
+                and cur_inv == 1 and obs['players'][self.role]['inventory'] != 5):
+            # Score two hypotheses only when the predictions discriminate.
+            eager = _fast_greedy_action(obs, self.ot_role, geo, True)
+            if eager != self.prev_pred_gr:
+                self.prev_styles = (self.prev_pred_gr, eager)
+                if self.delivery_evidence > 0:
+                    self.prev_pred_gr = eager
         self.prev_ot_pos = cur_pos
         self.prev_ot_dir = cur_dir
         self.prev_ot_inv = cur_inv
 
-        # 3. MODE A: Self-Play Specialist + Zero-Comm 2-Stage Focused RL-Beam (100% pure stateless cache!)
+        # Once per opening, try to join a public or synthetic trajectory.
         if self.is_self_mode:
-            if self.use_rollout and self.self_rollout and self.step_count >= self.self_start_step:
-                sim_now = MicroSim(obs, geo)
-                s_key = sim_now.state_key()
-                cached = self.shared_chunk_cache.get(s_key)
-                if cached is None:
-                    seed_c = 60000 + int(obs["remaining"]) * 97 + (int(sim_now.pos[0][0]) * 13 + int(sim_now.pos[1][1]) * 7)
-                    cached = _plan_self_chunk(
-                        sim_now, geo, self.actors_self,
-                        chunk_len=self.self_chunk_len, lookahead=self.self_lookahead,
-                        n_samples=self.self_samples, seed=seed_c,
-                    )
-                    if len(self.shared_chunk_cache) > 512:
-                        self.shared_chunk_cache.clear()
-                    self.shared_chunk_cache[s_key] = cached
-                self.self_plan, self.self_plan_snap = cached
-                self.self_plan_idx = 1
+            if self.use_rollout and self.self_rollout and self.step_count == self.self_start_step:
+                from route_policy import LayoutPlan, connect, layout
+                sim = MicroSim(obs, geo)
+                key = layout(sim)
+                route = self.routes.get(key)
+                if route is None:
+                    if key not in self.shared_chunk_cache:
+                        self.shared_chunk_cache[key] = LayoutPlan(
+                            geo, self.actors_self, self.self_chunk_len, self.self_lookahead, self.self_samples)
+                    self.layout_plan = self.shared_chunk_cache[key]
+                    route = self.layout_plan.starts, self.layout_plan.segment(0)
+                entry = connect(sim, *route)
+                if entry:
+                    plan, self.reverse = entry
+                    self.self_plan = plan
+                    self.self_plan_idx = 1
+                    a_me, a_ot = plan[0][self.role], plan[0][self.ot_role]
+                    my_tracker.last_my_action = a_me
+                    self.ot_tracker.last_my_action = a_ot
+                    self.prev_pred_self = a_ot
+                    return a_me
 
-                a0, a1, *_ = self.self_plan[0]
-                a_me, a_ot = (a0, a1) if self.role == 0 else (a1, a0)
-                my_tracker.last_my_action = int(a_me)
-                self.ot_tracker.last_my_action = int(a_ot)
-                self.prev_pred_self = int(a_ot)
-                return int(a_me)
-
-            # Warmup steps before self_start_step: pure deterministic actor_self
-            ma_me = int(np.argmax(lg_self))
-            ma_ot = int(np.argmax(lg_os))
-            self.prev_pred_self = kc.execute_macro_action(ma_ot, obs, self.ot_role, tg_ot, geo, pot_ot, self.ot_tracker, None)
-            return kc.execute_macro_action(ma_me, obs, self.role, my_tg, geo, my_pot, my_tracker, None)
+            if lg_os is not None:
+                self.prev_pred_self = kc.execute_macro_action(
+                    int(np.argmax(lg_os)), obs, self.ot_role, tg_ot, geo, pot_ot, self.ot_tracker, None)
+            return kc.execute_macro_action(int(np.argmax(lg_self)), obs, self.role,
+                                           my_tg, geo, my_pot, my_tracker, None)
 
         # 4. Cross-Play Anti-Deadlock + Ready-Pot Rescue + Abandoned-Bridge Guards!
         # Online adaptive right-of-way: yield immediately against non-yielding partners (greedy / stubborn / slow MLP),
@@ -1105,212 +1282,52 @@ class DualEpisodeController:
         ot_idle_r = my_tracker.ot_idle_steps / max(my_tracker.steps, 1)
         polite_cross = self.partner_is_greedy or (self.step_count >= 16 and ot_idle_r >= 0.35)
         my_inv = int(obs["players"][self.role]["inventory"])
-        guard_ma = self._check_handoff_anti_deadlock(obs, geo, my_inv, my_valid)
+        guard_ma = None
+        if obs["remaining"] <= 22:
+            guard_ma = self._finish_orders(obs, geo, my_inv, my_valid, my_tg)
+        if guard_ma is None:
+            guard_ma = self._check_handoff_anti_deadlock(obs, geo, my_inv, my_valid)
         if guard_ma is None:
             guard_ma = self._check_cross_rescue_and_bridge(obs, geo, my_inv, my_valid)
         if guard_ma is not None:
             return kc.execute_macro_action(guard_ma, obs, self.role, my_tg, geo, my_pot, my_tracker, rng_live, is_cross=polite_cross)
 
-        # 5. MODE B: 3-Actor Log-Prob Ensemble Cross-Play RL directly (dominates for idle, laggy, random, and non-greedy RL/MLP teachers!)
-        p_mode = self._infer_partner_mode(my_tracker)
-        is_fast_pred = (p_mode == "greedy")
-        if (p_mode == "slow_or_idle") or (not self.use_rollout) or (not self.cross_rollout) or ((not is_fast_pred) and (not self.rl_cross_rollout)):
-            lg_use = lg_cross_ens if lg_cross_ens is not None else lg_cross
-            if self.disable_conn_bridge:
-                # Stop piling onions/plates onto bridge counters that a stranger partner ignores!
-                v_nb = my_valid.copy()
-                if my_inv == 3 and (v_nb[kc.ACT_PUT_POT_A] or v_nb[kc.ACT_PUT_POT_B]):
-                    v_nb[kc.ACT_DROP_HANDOFF_POT] = False
-                if my_inv == 5 and (v_nb[kc.ACT_SCOOP_POT_A] or v_nb[kc.ACT_SCOOP_POT_B]):
-                    v_nb[kc.ACT_DROP_HANDOFF_PLATE] = False
-                lg_use = np.where(v_nb, lg_use, -1e9)
-            ma = int(np.argmax(lg_use))
-            return kc.execute_macro_action(ma, obs, self.role, my_tg, geo, my_pot, my_tracker, rng_live, is_cross=polite_cross)
+        # Reuse up to 11 verified moves. A short cooldown allows a few
+        # corrections on misses, with a hard per-episode cap even under noise.
+        if (self.use_rollout and self.cross_rollout and self._infer_partner_mode(my_tracker) == "greedy"
+                and geo.num_comps == 1):
+            can_search = self.searches_left > 0 and self.step_count >= self.next_search
+            if self.response or can_search:
+                sim = MicroSim(obs, geo)
+                if self.response and self.response[0][0] != sim.state_key():
+                    self.response.clear()
+                if not self.response and can_search:
+                    from response_search import route
+                    prior = my_tg.get(int(np.argmax(lg_cross)), (None, False))[0]
+                    # Deduplicate identical inputs only within this act_batch.
+                    eager = self.delivery_evidence > 0
+                    key = (geo, self.role, sim.state_key(), prior, eager)
+                    if batch_routes is None:
+                        batch_routes = {}
+                    if key not in batch_routes:
+                        batch_routes[key] = route(sim, self.role, prior, width=11, horizon=self.horizon,
+                                                  delivery=eager)[:11]
+                    self.response.extend(batch_routes[key])
+                    self.searches_left -= 1
+                    self.next_search = self.step_count + 4
+                if self.response:
+                    action = self.response.popleft()[1]
+                    my_tracker.last_my_action = action
+                    return action
 
-        # 6. MODE C: Full-Strength Closed-Loop Logit-Biased + Branch RL-MPC Rollout (Greedy-like partners!)
-        timers = obs["pot_timers"]
-        pots_sig = tuple(0 if timers[y][x] == 0 else (1 if timers[y][x] <= 20 else (2 if timers[y][x] < 23 else 3))
-                         for x, y in geo.pots)
-        self.steps_since_plan += 1
-
-        replan_int = 15 + (self.ep_hash % 4)
-        is_choice_inv = (my_inv == 1) or (my_inv == 3 and (my_valid[kc.ACT_PUT_POT_B] or my_valid[kc.ACT_DROP_HANDOFF_POT]))
-        need_plan = (
-            self.prev_pots_sig is None
-            or (my_inv != self.committed_inv and is_choice_inv and self.steps_since_plan >= 6)
-            or (pots_sig != self.prev_pots_sig and is_choice_inv and self.steps_since_plan >= 8)
-            or self.steps_since_plan >= replan_int
-        )
-
-        # Skip planning when <=1 valid action OR holding soup with no handoff option!
-        if need_plan and (int(my_valid.sum()) <= 1 or (my_inv == 9 and not my_valid[kc.ACT_DROP_HANDOFF_SOUP])):
-            need_plan = False
-            self.active_init_cand = CAND_PURE_RL
-            self.active_bias = B_ZERO
-            self.steps_since_plan = 0
-            self.committed_inv = my_inv
-            self.prev_pots_sig = pots_sig
-
-        if need_plan:
-            self.steps_since_plan = 0
-            self.committed_inv = my_inv
-            self.prev_pots_sig = pots_sig
-
-            p_me = obs["players"][self.role]["position"]
-            p_ot = obs["players"][self.ot_role]["position"]
-            um_c = geo.cell_to_id[(p_me[0], p_me[1])]
-            uo_c = geo.cell_to_id[(p_ot[0], p_ot[1])]
-            same_comp = (geo.comp_py[um_c] == geo.comp_py[uo_c])
-            has_br = same_comp and (len(geo.bridge_counters) > 0)
-
-            det_cands = _select_cross_candidates(obs, self.role, my_inv, my_valid, lg_cross, geo)
-            rl_top1 = int(np.argmax(lg_cross))
-            lg64 = lg_cross.astype(np.float64)
-            lg64 -= np.max(lg64)
-            lse = np.log(np.maximum(np.sum(np.where(my_valid, np.exp(lg64), 0.0)), 1e-30))
-            rl_logp = lg64 - lse
-
-            alt_det = [c for c in det_cands if c != rl_top1]
-            alt_det.sort(key=lambda c: (
-                0 if c >= 101 else (1 if c in (kc.ACT_PICK_PLATE_PILE, kc.ACT_PICK_PLATE_CNT, kc.ACT_PUT_POT_B, kc.ACT_DROP_HANDOFF_POT, kc.ACT_PICK_ONION_CNT) else 2),
-                -float(rl_logp[c]) if c < 16 else 0.0,
-            ))
-
-            raw_specs = [(CAND_PURE_RL, B_ZERO, 0.0)]
-            for c in alt_det[:5]:
-                raw_specs.append((c, B_ZERO, 0.14))
-            if has_br:
-                bias_pool = (B_SUPPLIER, B_COOKER, B_DELIVERER)
-            elif len(geo.pots) >= 2:
-                bias_pool = (B_DELIVERER, B_LOADER, B_POT_B)
-            else:
-                bias_pool = (B_DELIVERER, B_LOADER, B_CACHE)
-            for b in bias_pool:
-                raw_specs.append((CAND_PURE_RL, b, 0.24))
-            # Deduplicate identical (resolved_init_action, bias_object) specs to cut redundant rollouts ~30% for free!
-            specs = []
-            seen_sp = set()
-            for c_id, b_vec, hyst in raw_specs:
-                lg_t = np.where(my_valid, lg_cross + b_vec, -1e9) if b_vec is not B_ZERO else lg_cross
-                ma_t = _resolve_cand(c_id, my_inv, my_valid, int(np.argmax(lg_t)))
-                key_sp = (ma_t, id(b_vec), c_id >= 101)
-                if key_sp not in seen_sp:
-                    seen_sp.add(key_sp)
-                    specs.append((c_id, b_vec, hyst))
-                if len(specs) >= 8:
-                    break
-
-            M = len(specs)
-            sim0 = MicroSim(obs, geo)
-            sims = [sim0.clone() for _ in range(M)]
-            my_trs = [_clone_tracker(my_tracker) for _ in range(M)]
-            h_me = np.repeat(h_cross.reshape(1, -1), M, axis=0)
-            ot_trs = None if is_fast_pred else [_clone_tracker(self.ot_tracker) for _ in range(M)]
-            h_ot = None if is_fast_pred else np.repeat(self.ot_h_cross.reshape(1, -1), M, axis=0)
-
-            still = [True] * M
-            lim = [18 if s[0] >= 101 else 9 for s in specs]
-            cache_me = [None] * M
-            cache_ot = [None] * M
-            prev_inv_me = [my_inv] * M
-            prev_inv_ot = [int(obs["players"][self.ot_role]["inventory"])] * M
-            prev_pos_me = [(sim0.pos[self.role][0], sim0.pos[self.role][1])] * M
-            prev_pos_ot = [(sim0.pos[self.ot_role][0], sim0.pos[self.ot_role][1])] * M
-            prev_psig = [sim0.pots_sig() for _ in range(M)]
-
-            scores = np.zeros(M, dtype=np.float64)
-            disc = 1.0
-            gamma = 0.992
-            H_eff = self.horizon if is_fast_pred else self.rl_horizon
-            H = min(H_eff, sim0.rem)
-
-            for k in range(H):
-                cur_obs = [s.get_obs() for s in sims]
-                ev_m_i, ev_m_o, ev_m_v, ev_m_h, ev_m_t = [], [], [], [], []
-                ev_o_i, ev_o_o, ev_o_v, ev_o_h, ev_o_t = [], [], [], [], []
-                k_mod = (k % 4 == 0)
-
-                for m_i in range(M):
-                    s = sims[m_i]
-                    ps_c = s.pots_sig()
-                    pc = (ps_c != prev_psig[m_i])
-                    prev_psig[m_i] = ps_c
-                    pmc = (s.pos[self.role][0], s.pos[self.role][1])
-                    if specs[m_i][0] < 100 and k > 0 and s.inv[self.role] != my_inv:
-                        still[m_i] = False
-                    if k >= lim[m_i]:
-                        still[m_i] = False
-                    nm = (cache_me[m_i] is None or s.inv[self.role] != prev_inv_me[m_i] or pmc == prev_pos_me[m_i] or pc or k_mod)
-                    prev_inv_me[m_i] = s.inv[self.role]
-                    prev_pos_me[m_i] = pmc
-                    if nm:
-                        ff, vv, tt, _, pp = kc.extract_state_and_targets(cur_obs[m_i], self.role, my_trs[m_i], geo=geo, is_cross=True)
-                        ev_m_i.append(m_i); ev_m_o.append(ff); ev_m_v.append(vv); ev_m_h.append(h_me[m_i]); ev_m_t.append((tt, pp, vv))
-                    if not is_fast_pred:
-                        poc = (s.pos[self.ot_role][0], s.pos[self.ot_role][1])
-                        no = (cache_ot[m_i] is None or s.inv[self.ot_role] != prev_inv_ot[m_i] or poc == prev_pos_ot[m_i] or pc or k_mod)
-                        prev_inv_ot[m_i] = s.inv[self.ot_role]
-                        prev_pos_ot[m_i] = poc
-                        if no:
-                            ff, vv, tt, _, pp = kc.extract_state_and_targets(cur_obs[m_i], self.ot_role, ot_trs[m_i], geo=geo)
-                            ev_o_i.append(m_i); ev_o_o.append(ff); ev_o_v.append(vv); ev_o_h.append(h_ot[m_i]); ev_o_t.append((tt, pp, vv))
-
-                if ev_m_i:
-                    lgs_b, nhs = actor_cross.step(
-                        np.asarray(ev_m_o, dtype=np.float32),
-                        np.asarray(ev_m_v, dtype=np.bool_),
-                        np.asarray(ev_m_h, dtype=np.float32),
-                    )
-                    for j, m_i in enumerate(ev_m_i):
-                        h_me[m_i] = nhs[j]
-                        c_id, b_vec, _ = specs[m_i]
-                        tt, pp, vv = ev_m_t[j]
-                        lg_adj = np.where(vv, lgs_b[j] + b_vec, -1e9) if b_vec is not B_ZERO else lgs_b[j]
-                        rma = int(np.argmax(lg_adj))
-                        ma = _resolve_cand(c_id, sims[m_i].inv[self.role], vv, rma) if still[m_i] else rma
-                        cache_me[m_i] = (ma, tt, pp)
-
-                if ev_o_i:
-                    lgs_b, nhs = actor_cross.step(
-                        np.asarray(ev_o_o, dtype=np.float32),
-                        np.asarray(ev_o_v, dtype=np.bool_),
-                        np.asarray(ev_o_h, dtype=np.float32),
-                    )
-                    for j, m_i in enumerate(ev_o_i):
-                        h_ot[m_i] = nhs[j]
-                        tt, pp, _ = ev_o_t[j]
-                        cache_ot[m_i] = (int(np.argmax(lgs_b[j])), tt, pp)
-
-                for m_i in range(M):
-                    ma, tt, pp = cache_me[m_i]
-                    a_m = kc.execute_macro_action(ma, cur_obs[m_i], self.role, tt, geo, pp, my_trs[m_i], None, is_cross=True)
-                    if is_fast_pred:
-                        a_o = _fast_greedy_action(cur_obs[m_i], self.ot_role, geo)
-                    else:
-                        mo, tto, ppo = cache_ot[m_i]
-                        a_o = kc.execute_macro_action(mo, cur_obs[m_i], self.ot_role, tto, geo, ppo, ot_trs[m_i], None)
-                    a0, a1 = (a_m, a_o) if self.role == 0 else (a_o, a_m)
-                    sp = sims[m_i].step(a0, a1)
-                    if sp > 0.0:
-                        scores[m_i] += disc * 20.0 * sp
-                    pt = sims[m_i].pot_timers
-                    for px, py in geo.pots:
-                        if pt[py][px] == 0:
-                            scores[m_i] -= disc * 0.12
-                disc *= gamma
-
-            for m_i in range(M):
-                c_id, b_vec, hyst = specs[m_i]
-                lg_init = np.where(my_valid, lg_cross + b_vec, -1e9) if b_vec is not B_ZERO else lg_cross
-                rma_init = int(np.argmax(lg_init))
-                base_ma = _resolve_cand(c_id, my_inv, my_valid, rma_init)
-                scores[m_i] += disc * _terminal_potential(sims[m_i], credit_bridges=True) + self.prior_weight * float(rl_logp[base_ma]) - hyst
-            bm = int(np.argmax(scores))
-            self.active_init_cand, self.active_bias, _ = specs[bm]
-
-        # Closed-loop execution on LIVE obs + LIVE actor_cross logits + winning soft bias!
-        use_bias = self.active_bias if self.steps_since_plan <= 12 else B_ZERO
-        lg_live = np.where(my_valid, lg_cross + use_bias, -1e9) if use_bias is not B_ZERO else lg_cross
-        rma_live = int(np.argmax(lg_live))
-        ma_live = _resolve_cand(self.active_init_cand, my_inv, my_valid, rma_live) if self.steps_since_plan <= 10 else rma_live
-        return kc.execute_macro_action(ma_live, obs, self.role, my_tg, geo, my_pot, my_tracker, rng_live, is_cross=True)
+        # Fall back to the batched actor or ensemble without more simulation.
+        lg_use = lg_cross_ens if lg_cross_ens is not None else lg_cross
+        if self.disable_conn_bridge:
+            v_nb = my_valid.copy()
+            if my_inv == 3 and (v_nb[kc.ACT_PUT_POT_A] or v_nb[kc.ACT_PUT_POT_B]):
+                v_nb[kc.ACT_DROP_HANDOFF_POT] = False
+            if my_inv == 5 and (v_nb[kc.ACT_SCOOP_POT_A] or v_nb[kc.ACT_SCOOP_POT_B]):
+                v_nb[kc.ACT_DROP_HANDOFF_PLATE] = False
+            lg_use = np.where(v_nb, lg_use, -1e9)
+        return kc.execute_macro_action(int(np.argmax(lg_use)), obs, self.role, my_tg, geo,
+                                       my_pot, my_tracker, rng_live, is_cross=polite_cross)

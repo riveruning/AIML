@@ -357,7 +357,7 @@ class MapGeo:
             if role == 1 or osc_count >= 2:
                 if a_avoid != 4:
                     return a_avoid, 6
-                return self.yield_step(my_pos, other_pos, target=target, rng=rng, force_move=True), 4
+                return self.yield_step(my_pos, other_pos, target=target, rng=rng, force_move=True, avoid_traps=is_cross), 4
             return 4, 0
 
         # If currently committed to a ring/corridor detour, stick with a_avoid!
@@ -412,7 +412,7 @@ class MapGeo:
                 elif my_stuck >= 2:
                     if a_avoid != 4:
                         return a_avoid, 5
-                    return self.yield_step(my_pos, other_pos, target=target, rng=rng, force_move=True), 3
+                    return self.yield_step(my_pos, other_pos, target=target, rng=rng, force_move=True, avoid_traps=is_cross), 3
             return a_direct, 0
 
         # Case B: 1-tile adjacency (next_pos == other_pos)!
@@ -426,7 +426,7 @@ class MapGeo:
         if should_yield:
             if a_avoid != 4:
                 return a_avoid, 6
-            return self.yield_step(my_pos, other_pos, target=target, rng=rng, force_move=True), 3
+            return self.yield_step(my_pos, other_pos, target=target, rng=rng, force_move=True, avoid_traps=is_cross), 3
 
         return (a_direct if my_stuck == 0 else 4), 0
 
@@ -467,7 +467,8 @@ class MapGeo:
                     q.append(v)
         return best_act, best_cost
 
-    def yield_step(self, my_pos, other_pos, target=None, rng=None, force_move=False, banned_cell=None):
+    def yield_step(self, my_pos, other_pos, target=None, rng=None, force_move=False, banned_cell=None,
+                   avoid_traps=False):
         """Move to a safe adjacent cell that clears the corridor for partner."""
         u0 = self.cell_to_id[my_pos]
         uo = self.cell_to_id[other_pos]
@@ -480,6 +481,18 @@ class MapGeo:
             d_ot = int(self.dist[v, uo])
             d_tg = self.dist_to_cell(v, target) if target is not None else 0
             score = (int(self.degree[v]) * 1.5 + d_ot * 1.2 - 0.15 * d_tg)
+            if avoid_traps and self.degree_py[u0] >= 3 and self.degree_py[v] == 2:
+                # A side corridor can look spacious at the junction but end
+                # one step later. Avoid yielding into a trap a partner can seal.
+                prev, cur = u0, v
+                while self.degree_py[cur] == 2:
+                    left, right = self.neighbors[cur]
+                    nxt = left[1] if left[1] != prev else right[1]
+                    prev, cur = cur, nxt
+                    if cur == u0:
+                        break
+                if self.degree_py[cur] == 1:
+                    score -= 6.0
             if rng is not None:
                 score += float(rng.uniform(-0.05, 0.05))
             cands.append((score, a))

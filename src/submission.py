@@ -1,18 +1,13 @@
-"""LAB4 Multi-Agent Cooperative RL Submission.
-
-Loads frozen Dual-Specialist Recurrent GRU Actors (trained via CTDE MAPPO + FCP + Procedural Maps)
-from artifact_dir, maintains strictly independent per-episode recurrent & partner state, identifies
-partner type online strictly from public observations, and runs:
-  - Mode A (Self-Play): Zero-communication Chunked Logit-Biased RL-Guided Beam Search across our
-    4-actor RL portfolio with zero live NN overhead during verified chunk execution.
-  - Mode B (Unseen RL / Teacher PPO / Laggy / Role-Biased / Slow Partners):
-    3-Actor Log-Prob Ensemble (v3_full + v4_cross + v6_robust_cross) + Handoff Anti-Deadlock Guard.
-  - Mode C (Greedy-like Partners):
-    Full-Strength Closed-Loop Logit-Biased + Action-Branch RL-MPC Rollout Best-Response.
-"""
+"""LAB4 batched MAPPO inference with verified public routes and bounded search."""
 import json
+import os
 from pathlib import Path
 import sys
+
+# The grader allocates a single CPU. Set these before the first NumPy import.
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[_var] = "1"
+
 import numpy as np
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
@@ -22,11 +17,13 @@ if _THIS_DIR not in sys.path:
 import kitchen_core as kc
 from nn_policy import NumpyRecurrentActor
 import rl_rollout_planner as rp
+import route_policy
 
 
 class Agent:
     def __init__(self, artifact_dir):
         self.root = Path(artifact_dir)
+        self.routes = route_policy.load(self.root)
         cfg_path = self.root / "config.json"
         self.cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
         self.temperature = float(self.cfg.get("temperature", 0.0))
@@ -109,7 +106,7 @@ class Agent:
                     self_chunk_len=self.self_chunk_len,
                     self_lookahead=self.self_lookahead,
                     self_samples=self.self_samples,
-                    shared_chunk_cache=self._chunk_cache,
+                    shared_chunk_cache=self._chunk_cache, routes=self.routes,
                 )
                 for _ in range(n)
             ]
@@ -141,30 +138,45 @@ class Agent:
             meta = []
             need_keys = {k: [] for k in set([self.self_key, self.cross_key] + self.cross_ens_keys)}
             ens_active_rows = []
+            alternate = self.cfg.get('self_portfolio', [])
+            specialist = alternate[1] if len(alternate) > 1 else None
+            if specialist:
+                need_keys.setdefault(specialist, [])
 
             for j, i in enumerate(active_idx):
                 ctrl = self.controllers[i]
-                f, v, tg, geo, pot = kc.extract_state_and_targets(observations[i], self.role, self.trackers[i], is_cross=(not ctrl.is_self_mode))
+                # A kitchen's fixed geometry lasts until reset, even if items move.
+                f, v, tg, geo, pot = kc.extract_state_and_targets(
+                    observations[i], self.role, self.trackers[i], geo=ctrl.geo, is_cross=not ctrl.is_self_mode)
+                if ctrl.geo is None:
+                    # Separate narrow corridors favor a checkpoint trained
+                    # for coordinated handoffs, without an extra actor call.
+                    ctrl.ensemble = self.cross_ens_keys
+                    if (specialist and specialist not in self.cross_ens_keys
+                            and len(self.cross_ens_keys) == 3
+                            and geo.num_comps > 1 and max(geo.degree_py) <= 2):
+                        ctrl.ensemble = self.cross_ens_keys[:2] + [specialist]
+                ctrl.geo = geo
                 obs_arr[j] = f
                 val_arr[j] = v
                 meta.append((tg, geo, pot))
                 if ctrl.is_self_mode:
                     need_keys[self.self_key].append((j, i))
-                    if ctrl.step_count < 40:
-                        for ek in self.cross_ens_keys:
+                    if ctrl.step_count <= 40:
+                        for ek in ctrl.ensemble:
                             if ek != self.self_key:
                                 need_keys[ek].append((j, i))
-                        if self.cross_key not in self.cross_ens_keys and self.cross_key != self.self_key:
+                        if self.cross_key not in ctrl.ensemble and self.cross_key != self.self_key:
                             need_keys[self.cross_key].append((j, i))
                 else:
-                    # Cross-play: always step cross_key; step full ensemble whenever not confirmed fast greedy!
-                    p_mode_est = ctrl._infer_partner_mode(self.trackers[i])
-                    use_ens = (p_mode_est != "greedy") or (ctrl.step_count < 40)
-                    if use_ens and len(self.cross_ens_keys) > 1:
+                    # During a verified greedy response only the cross actor supplies the prior.
+                    searching = (self.use_rollout and self.cross_rollout and geo.num_comps == 1
+                                 and ctrl.step_count >= 40 and ctrl._infer_partner_mode(self.trackers[i]) == "greedy")
+                    if not searching and len(self.cross_ens_keys) > 1:
                         ens_active_rows.append((j, i))
-                        for ek in self.cross_ens_keys:
+                        for ek in ctrl.ensemble:
                             need_keys[ek].append((j, i))
-                        if self.cross_key not in self.cross_ens_keys:
+                        if self.cross_key not in ctrl.ensemble:
                             need_keys[self.cross_key].append((j, i))
                     else:
                         need_keys[self.cross_key].append((j, i))
@@ -181,27 +193,24 @@ class Agent:
                     self.h_by_key[k][i] = nhs[idx_r]
                     lg_by_key[k][i] = lgs[idx_r]
 
-            # Combine log-probabilities for Mode B ensemble episodes
+            # All actors have the same mask. For argmax the log-softmax
+            # normalizers are action-independent, so sum the masked logits.
             lg_ens_map = {}
-            if ens_active_rows and len(self.cross_ens_keys) > 1:
-                for j, i in ens_active_rows:
-                    vv = val_arr[j]
-                    lp_sum = np.zeros(kc.NUM_MACRO_ACTIONS, dtype=np.float64)
-                    for ek in self.cross_ens_keys:
-                        lg64 = lg_by_key[ek][i].astype(np.float64)
-                        lg64 = lg64 - np.max(lg64)
-                        lse = np.log(np.maximum(np.sum(np.where(vv, np.exp(lg64), 0.0)), 1e-30))
-                        lp_sum += (lg64 - lse)
-                    lg_ens_map[i] = np.where(vv, (lp_sum / len(self.cross_ens_keys)).astype(np.float32), -1e9)
+            if ens_active_rows:
+                indices = [i for _, i in ens_active_rows]
+                ensemble = np.sum([[lg_by_key[self.controllers[i].ensemble[j]][i] for i in indices]
+                                   for j in range(len(self.cross_ens_keys))],
+                                  axis=0, dtype=np.float64)
+                lg_ens_map = dict(zip(indices, ensemble))
 
+            batch_routes = {}
             for j, i in enumerate(active_idx):
                 tg, geo, pot = meta[j]
                 lgs_i = lg_by_key[self.self_key].get(i)
                 lgc_i = lg_by_key[self.cross_key].get(i)
                 if lgc_i is None:
-                    lgs_tmp, nh_tmp = self.actor_cross.step(obs_arr[j:j + 1], val_arr[j:j + 1], self.h_by_key[self.cross_key][i:i + 1])
-                    self.h_by_key[self.cross_key][i] = nh_tmp[0]
-                    lgc_i = lgs_tmp[0]
+                    # The self-play partner check has ended. No single-row GRU call.
+                    lgc_i = lgs_i
                 if lgs_i is None:
                     lgs_i = lgc_i
                 a = self.controllers[i].choose_action(
@@ -210,8 +219,11 @@ class Agent:
                     lgs_i, self.h_by_key[self.self_key][i],
                     lgc_i, self.h_by_key[self.cross_key][i],
                     val_arr[j], obs_arr[j], self.rngs[i],
-                    lg_cross_ens=lg_ens_map.get(i),
+                    lg_cross_ens=lg_ens_map.get(i), batch_routes=batch_routes,
                 )
+                ctrl = self.controllers[i]
+                if not ctrl.is_self_mode:
+                    a = ctrl.resolve_standoff(observations[i], geo, self.trackers[i], int(a))
                 actions[i] = int(a) if 0 <= int(a) < 6 else 4
             return actions
 

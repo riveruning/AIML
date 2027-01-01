@@ -16,12 +16,13 @@ def build_zip(out_zip, weight_paths=None, self_weights=None, cross_weights=None,
               portfolio=None, cross_ensemble=None, temperature=0.0, use_rollout=False, self_rollout=True,
               cross_rollout=False, rl_cross_rollout=False, rollout_horizon=30, rl_rollout_horizon=18,
               rollout_prior=0.25, self_chunk_len=48, self_lookahead=68, self_samples=14,
-              also_stage_to_src=False):
+              also_stage_to_src=False, fast_env=False):
     out_zip = Path(out_zip)
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         stage = Path(td)
-        for fname in ("submission.py", "kitchen_core.py", "nn_policy.py", "rl_rollout_planner.py"):
+        for fname in ("submission.py", "kitchen_core.py", "nn_policy.py", "rl_rollout_planner.py",
+                      "route_policy.py", "routes.json", "response_search.py"):
             shutil.copy2(LAB4_ROOT / "src" / fname, stage / fname)
         if self_weights and cross_weights:
             # Deduplicate identical source paths into clean artifact filenames
@@ -103,13 +104,32 @@ def build_zip(out_zip, weight_paths=None, self_weights=None, cross_weights=None,
             print(f"ZIP contents ({len(names)} files): {names}")
             assert "submission.py" in names, "submission.py missing from ZIP root!"
             assert len(names) <= 2000, "Too many files!"
+            assert sum(i.file_size for i in zf.infolist()) <= 512 * 1024**2
             zf.extractall(vdir)
         test_code = f"""
 import sys, json, numpy as np
 sys.path.insert(0, {repr(vdir)})
-sys.path.insert(0, {repr(str(LAB4_ROOT / "src"))})
 from submission import Agent
-from arena.engine import Engine
+from pathlib import Path
+for module in ("submission", "nn_policy", "rl_rollout_planner", "kitchen_core", "route_policy"):
+    assert Path(sys.modules[module].__file__).resolve().parent == Path({repr(vdir)}).resolve()
+if {fast_env!r}:
+    sys.path.append({repr(str(LAB4_ROOT / "scripts"))})
+    from fast_env import FastOvercookedEnv
+    class Engine:
+        def __init__(self, spec):
+            self.spec = spec
+        def reset(self, case):
+            self.envs = [FastOvercookedEnv(self.spec) for _ in case["env_seeds"]]
+            return [e.reset(np.random.default_rng(seed), case["random_spawn"],
+                            case["swap_starts"] and i%2 == 1)
+                    for i,(e,seed) in enumerate(zip(self.envs,case["env_seeds"]))]
+        def step(self, a, b):
+            return [e.step(x,y)[0] for e,x,y in zip(self.envs,a,b)], None, None
+    print("Smoke test engine: FastOvercookedEnv (local proxy)")
+else:
+    sys.path.append({repr(str(LAB4_ROOT / "src"))})
+    from arena.engine import Engine
 maps = json.loads(open({repr(str(LAB4_ROOT / "public-maps.json"))}, encoding="utf-8").read())
 for m in [maps[0], maps[2], maps[4], maps[9]]:
     eng = Engine(m)
@@ -133,7 +153,7 @@ a4_0, a4_1 = Agent({repr(vdir)}), Agent({repr(vdir)})
 a1_0, a1_1 = Agent({repr(vdir)}), Agent({repr(vdir)})
 a4_0.reset([101, 102, 103, 104], 0); a4_1.reset([201, 202, 203, 204], 1)
 a1_0.reset([101], 0); a1_1.reset([201], 1)
-for t_chk in range(30):
+for t_chk in range(100):
     b4_0, b4_1 = a4_0.act_batch(obs4), a4_1.act_batch(obs4)
     b1_0, b1_1 = a1_0.act_batch(obs1), a1_1.act_batch(obs1)
     assert b4_0[0] == b1_0[0] and b4_1[0] == b1_1[0], f"Episode-independence failed at t={{t_chk}}: {{b4_0[0], b4_1[0]}} vs {{b1_0[0], b1_1[0]}}"
@@ -141,7 +161,7 @@ for t_chk in range(30):
     obs1, _, _ = eng1.step(b1_0, b1_1)
 print("ISOLATED ZIP + STRICT EPISODE-INDEPENDENCE VERIFICATION PASSED!")
 """
-        subprocess.run([sys.executable, "-c", test_code], check=True)
+        subprocess.run([sys.executable, "-I", "-B", "-c", test_code], check=True)
 
 
 if __name__ == "__main__":
@@ -164,6 +184,7 @@ if __name__ == "__main__":
     ap.add_argument("--self-lookahead", type=int, default=68)
     ap.add_argument("--self-samples", type=int, default=14)
     ap.add_argument("--sync-src", action="store_true")
+    ap.add_argument("--fast-env", action="store_true", help="Use local NumPy simulator for smoke tests only")
     args = ap.parse_args()
     build_zip(
         args.out, weight_paths=args.weights,
@@ -176,5 +197,5 @@ if __name__ == "__main__":
         rollout_prior=args.rollout_prior,
         self_chunk_len=args.self_chunk_len, self_lookahead=args.self_lookahead,
         self_samples=args.self_samples,
-        also_stage_to_src=args.sync_src,
+        also_stage_to_src=args.sync_src, fast_env=args.fast_env,
     )

@@ -15,7 +15,7 @@
   "self_rollout": true,
   "cross_rollout": true,
   "rl_cross_rollout": false,
-  "rollout_horizon": 30,
+  "rollout_horizon": 44,
   "rl_rollout_horizon": 18,
   "rollout_prior": 0.25,
   "self_chunk_len": 40,
